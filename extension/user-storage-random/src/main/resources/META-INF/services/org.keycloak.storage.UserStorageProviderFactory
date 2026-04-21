@@ -1,0 +1,2 @@
+org.keycloak.quickstart.random.readonly.PropertyFileUserStorageProviderFactory
+org.keycloak.quickstart.random.writeable.PropertyFileUserStorageProviderFactory

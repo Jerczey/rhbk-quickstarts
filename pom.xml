@@ -375,6 +375,7 @@
             </properties>
             <modules>
                 <module>extension/user-storage-simple</module>
+                <module>extension/user-storage-random</module>
                 <module>extension/user-storage-jpa</module>
             </modules>
             <dependencyManagement>
