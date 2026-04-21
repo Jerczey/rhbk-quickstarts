@@ -54,6 +54,7 @@ nbproject
 # Maven #
 #########
 target
+.m2/
 
 
 # Node.js #
