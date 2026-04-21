@@ -22,6 +22,11 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Stream;
 
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Scope;
 import org.keycloak.component.ComponentModel;
 import org.keycloak.credential.CredentialInput;
 import org.keycloak.credential.CredentialInputUpdater;
@@ -49,6 +54,8 @@ public class PropertyFileUserStorageProvider implements
         CredentialInputValidator,
         CredentialInputUpdater
 {
+    private static final Tracer TRACER = GlobalOpenTelemetry.getTracer("org.keycloak.quickstart.user-storage-simple");
+
     protected KeycloakSession session;
     protected Properties properties;
     protected ComponentModel model;
@@ -65,15 +72,41 @@ public class PropertyFileUserStorageProvider implements
 
     @Override
     public UserModel getUserByUsername(RealmModel realm, String username) {
-        UserModel adapter = loadedUsers.get(username);
-        if (adapter == null) {
-            String password = properties.getProperty(username);
-            if (password != null) {
-                adapter = createAdapter(realm, username);
-                loadedUsers.put(username, adapter);
+        Span getUserByUsernameSpan = TRACER.spanBuilder("user-storage.getUserByUsername").startSpan();
+        getUserByUsernameSpan.setAttribute("user.storage.provider.id", model.getId());
+        getUserByUsernameSpan.setAttribute("realm.name", realm.getName());
+        getUserByUsernameSpan.setAttribute("username", username);
+        try (Scope ignored = getUserByUsernameSpan.makeCurrent()) {
+            UserModel adapter = loadedUsers.get(username);
+            getUserByUsernameSpan.setAttribute("cache.hit", adapter != null);
+            if (adapter == null) {
+                Span lookupSpan = TRACER.spanBuilder("user-storage.getUserByUsername.lookup-property").startSpan();
+                String password;
+                try {
+                    password = properties.getProperty(username);
+                    lookupSpan.setAttribute("user.exists", password != null);
+                } finally {
+                    lookupSpan.end();
+                }
+                if (password != null) {
+                    Span createAdapterSpan = TRACER.spanBuilder("user-storage.getUserByUsername.create-adapter").startSpan();
+                    try {
+                        adapter = createAdapter(realm, username);
+                        loadedUsers.put(username, adapter);
+                    } finally {
+                        createAdapterSpan.end();
+                    }
+                }
             }
+            getUserByUsernameSpan.setAttribute("result.found", adapter != null);
+            return adapter;
+        } catch (RuntimeException e) {
+            getUserByUsernameSpan.recordException(e);
+            getUserByUsernameSpan.setStatus(StatusCode.ERROR, "getUserByUsername failed");
+            throw e;
+        } finally {
+            getUserByUsernameSpan.end();
         }
-        return adapter;
     }
 
     protected UserModel createAdapter(RealmModel realm, String username) {
@@ -92,9 +125,30 @@ public class PropertyFileUserStorageProvider implements
 
     @Override
     public UserModel getUserById(RealmModel realm, String id) {
-        StorageId storageId = new StorageId(id);
-        String username = storageId.getExternalId();
-        return getUserByUsername(realm, username);
+        Span getUserByIdSpan = TRACER.spanBuilder("user-storage.getUserById").startSpan();
+        getUserByIdSpan.setAttribute("user.storage.provider.id", model.getId());
+        getUserByIdSpan.setAttribute("realm.name", realm.getName());
+        getUserByIdSpan.setAttribute("storage.id", id);
+        try (Scope ignored = getUserByIdSpan.makeCurrent()) {
+            Span parseStorageIdSpan = TRACER.spanBuilder("user-storage.getUserById.parse-storage-id").startSpan();
+            String username;
+            try {
+                StorageId storageId = new StorageId(id);
+                username = storageId.getExternalId();
+                parseStorageIdSpan.setAttribute("username", username);
+            } finally {
+                parseStorageIdSpan.end();
+            }
+            UserModel user = getUserByUsername(realm, username);
+            getUserByIdSpan.setAttribute("result.found", user != null);
+            return user;
+        } catch (RuntimeException e) {
+            getUserByIdSpan.recordException(e);
+            getUserByIdSpan.setStatus(StatusCode.ERROR, "getUserById failed");
+            throw e;
+        } finally {
+            getUserByIdSpan.end();
+        }
     }
 
     @Override
@@ -118,12 +172,60 @@ public class PropertyFileUserStorageProvider implements
 
     @Override
     public boolean isValid(RealmModel realm, UserModel user, CredentialInput input) {
-        if (!supportsCredentialType(input.getType()) || !(input instanceof UserCredentialModel)) return false;
+        Span isValidSpan = TRACER.spanBuilder("user-storage.isValid").startSpan();
+        isValidSpan.setAttribute("user.storage.provider.id", model.getId());
+        isValidSpan.setAttribute("realm.name", realm.getName());
+        isValidSpan.setAttribute("username", user.getUsername());
+        isValidSpan.setAttribute("credential.type", input.getType());
 
-        UserCredentialModel cred = (UserCredentialModel)input;
-        String password = properties.getProperty(user.getUsername());
-        if (password == null) return false;
-        return password.equals(cred.getValue());
+        try (Scope ignored = isValidSpan.makeCurrent()) {
+            Span inputValidationSpan = TRACER.spanBuilder("user-storage.isValid.check-input").startSpan();
+            boolean supportedInput;
+            try {
+                supportedInput = supportsCredentialType(input.getType()) && (input instanceof UserCredentialModel);
+                inputValidationSpan.setAttribute("input.supported", supportedInput);
+            } finally {
+                inputValidationSpan.end();
+            }
+            if (!supportedInput) {
+                isValidSpan.setAttribute("auth.result", "unsupported-input");
+                return false;
+            }
+
+            UserCredentialModel cred = (UserCredentialModel) input;
+
+            Span passwordLookupSpan = TRACER.spanBuilder("user-storage.isValid.lookup-password").startSpan();
+            String password;
+            try {
+                password = properties.getProperty(user.getUsername());
+                passwordLookupSpan.setAttribute("password.found", password != null);
+            } finally {
+                passwordLookupSpan.end();
+            }
+
+            if (password == null) {
+                isValidSpan.setAttribute("auth.result", "password-missing");
+                return false;
+            }
+
+            Span passwordCheckSpan = TRACER.spanBuilder("user-storage.isValid.compare-password").startSpan();
+            boolean valid;
+            try {
+                valid = password.equals(cred.getValue());
+                passwordCheckSpan.setAttribute("password.match", valid);
+            } finally {
+                passwordCheckSpan.end();
+            }
+
+            isValidSpan.setAttribute("auth.result", valid ? "success" : "invalid-credentials");
+            return valid;
+        } catch (RuntimeException e) {
+            isValidSpan.recordException(e);
+            isValidSpan.setStatus(StatusCode.ERROR, "isValid failed");
+            throw e;
+        } finally {
+            isValidSpan.end();
+        }
     }
 
     // CredentialInputUpdater methods
